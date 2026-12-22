@@ -542,10 +542,11 @@ impl<F: BufFactory> StreamMap<F> {
     }
 
     /// Queues RESET_STREAM unless the send side is already complete or the
-    /// stream has been collected.
+    /// stream has been collected. A repeated reset keeps the first error code.
     pub fn insert_reset(&mut self, stream_id: u64, error_code: u64, final_size: u64) {
-        if let Some(stream) = self.streams.get(&stream_id) {
+        if let Some(stream) = self.streams.get_mut(&stream_id) {
             if !stream.send.is_complete() && !stream.send.reset_acknowledged() {
+                let error_code = stream.send.reset_code(error_code);
                 self.reset.insert(
                     stream_id,
                     (error_code, final_size, stream.send.reliable_reset_size),
