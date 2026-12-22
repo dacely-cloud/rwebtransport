@@ -163,6 +163,88 @@ fn negotiated_reliable_reset_preserves_the_initial_stream_bytes() {
     );
 }
 
+fn reliable_reset_pipe() -> crate::test_utils::Pipe {
+    let mut config = crate::test_utils::Pipe::default_config("cubic").unwrap();
+    config.enable_reliable_stream_reset();
+    let mut pipe = crate::test_utils::Pipe::with_config(&mut config).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+    assert_eq!(pipe.client.stream_send(4, b"hello", false), Ok(5));
+    assert_eq!(pipe.advance(), Ok(()));
+    pipe
+}
+
+/// Both frames are under way at once: the peer's STOP_SENDING has another code than our reset.
+#[test]
+fn stop_sending_after_a_reset_does_not_change_its_code() {
+    let mut pipe = reliable_reset_pipe();
+    assert_eq!(pipe.client.stream_shutdown(4, Shutdown::Write, 23), Ok(()));
+    let reset = crate::test_utils::emit_flight(&mut pipe.client).unwrap();
+    assert_eq!(pipe.server.stream_shutdown(4, Shutdown::Read, 42), Ok(()));
+    let stop = crate::test_utils::emit_flight(&mut pipe.server).unwrap();
+    assert_eq!(crate::test_utils::process_flight(&mut pipe.server, reset), Ok(()));
+    assert_eq!(crate::test_utils::process_flight(&mut pipe.client, stop), Ok(()));
+    for (packet, _) in crate::test_utils::emit_flight(&mut pipe.client).unwrap_or_default() {
+        let mut packet = packet;
+        for frame in
+            crate::test_utils::decode_pkt(&mut pipe.server, &mut packet).unwrap()
+        {
+            if let frame::Frame::ResetStream { error_code, .. } = frame {
+                assert_eq!(error_code, 23);
+            }
+        }
+    }
+    assert_eq!(pipe.client.stream_send(8, b"next", true), Ok(4));
+    assert_eq!(pipe.advance(), Ok(()));
+    assert_eq!(pipe.server.local_error(), None);
+}
+
+/// The application resets a stream that already answered STOP_SENDING.
+#[test]
+fn a_reset_after_stop_sending_does_not_change_the_code() {
+    let mut pipe = reliable_reset_pipe();
+    assert_eq!(pipe.server.stream_shutdown(4, Shutdown::Read, 42), Ok(()));
+    let stop = crate::test_utils::emit_flight(&mut pipe.server).unwrap();
+    assert_eq!(crate::test_utils::process_flight(&mut pipe.client, stop), Ok(()));
+    let _ = pipe.client.stream_shutdown(4, Shutdown::Write, 23);
+    let flight = crate::test_utils::emit_flight(&mut pipe.client).unwrap();
+    for (mut packet, _) in flight {
+        for frame in
+            crate::test_utils::decode_pkt(&mut pipe.server, &mut packet).unwrap()
+        {
+            if let frame::Frame::ResetStream { error_code, .. } = frame {
+                assert_eq!(error_code, 42);
+            }
+        }
+    }
+}
+
+/// RFC 9000, 3.5: who sent STOP_SENDING may ignore the code of later resets. Without
+/// STOP_SENDING, draft-ietf-quic-reliable-stream-reset requires a connection error.
+#[test]
+fn a_changed_reset_code_is_fatal_only_without_stop_sending() {
+    for stopped in [false, true] {
+        let mut pipe = reliable_reset_pipe();
+        if stopped {
+            assert_eq!(pipe.server.stream_shutdown(4, Shutdown::Read, 42), Ok(()));
+        }
+        let reset = |error_code| frame::Frame::ResetStream {
+            stream_id: 4,
+            error_code,
+            final_size: 5,
+            reliable_size: None,
+        };
+        let mut buf = [0; 65535];
+        let first = pipe.send_pkt_to_server(Type::Short, &[reset(23)], &mut buf);
+        assert!(first.is_ok());
+        let second = pipe.send_pkt_to_server(Type::Short, &[reset(42)], &mut buf);
+        if stopped {
+            assert!(second.is_ok());
+        } else {
+            assert_eq!(second, Err(Error::InvalidStreamState(4)));
+        }
+    }
+}
+
 #[test]
 fn transport_params_forbid_duplicates() {
     // Given an encoded param.

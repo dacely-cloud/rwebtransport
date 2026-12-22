@@ -8540,14 +8540,16 @@ impl<F: BufFactory> Connection<F> {
                 let was_readable = stream.is_readable();
                 let priority_key = Arc::clone(&stream.priority_key);
 
-                if check_error_code
-                    && stream
-                        .recv
-                        .reset_error()
-                        .is_some_and(|old| old != error_code)
-                {
-                    return Err(Error::InvalidStreamState(stream_id));
-                }
+                // The reset may answer our STOP_SENDING after the peer already
+                // reset the stream itself. RFC 9000, Section 3.5 lets us ignore
+                // the code of a RESET_STREAM once we sent STOP_SENDING.
+                let error_code = match stream.recv.reset_error() {
+                    Some(old) if stream.recv.is_draining() => old,
+                    Some(old) if check_error_code && old != error_code => {
+                        return Err(Error::InvalidStreamState(stream_id));
+                    }
+                    _ => error_code,
+                };
                 let stream::RecvBufResetReturn {
                     max_data_delta,
                     consumed_flowcontrol,

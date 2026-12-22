@@ -185,6 +185,9 @@ where
 
     /// The STOP_SENDING error and whether it was returned to the application.
     peer_stop_sending: PeerStopSendingState,
+
+    /// The error code of the first RESET_STREAM. Every later one repeats it.
+    reset_code: Option<u64>,
 }
 
 impl<F: BufFactory> SendBuf<F> {
@@ -667,6 +670,12 @@ impl<F: BufFactory> SendBuf<F> {
     /// Returns true if the stream was shut down.
     pub fn is_shutdown(&self) -> bool {
         self.shutdown
+    }
+
+    /// Returns the code that RESET_STREAM must carry. A local reset and an answer to
+    /// STOP_SENDING can both ask for one, but its code must not change once it was sent.
+    pub(crate) fn reset_code(&mut self, error_code: u64) -> u64 {
+        *self.reset_code.get_or_insert(error_code)
     }
 
     /// Returns true if the send side was shut down by the application or
