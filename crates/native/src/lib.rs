@@ -23,6 +23,7 @@
 //! Events delivered to `onEvent(ev)` are plain objects `{ type, ... }`. See
 //! `ev_to_js`.
 
+mod boundary;
 mod config;
 mod driver;
 mod parser_memory;
@@ -117,13 +118,16 @@ impl EventSink for NeonSink {
             // Dequeued by the JS loop: no longer contributing to queue depth. Wake
             // the driver if this cleared back-pressure so it re-drains withheld data.
             release_inflight_batch(&shared, &waker);
-            let f = cb.to_inner(&mut cx);
-            for ev in &events {
-                let obj = ev_to_js(&mut cx, ev)?;
-                let this = cx.undefined();
-                let args = [obj.upcast::<JsValue>()];
-                f.call(&mut cx, this, args)?;
-            }
+            boundary::deliver(&mut cx, |cx| {
+                let f = cb.to_inner(cx);
+                for ev in &events {
+                    let obj = ev_to_js(cx, ev)?;
+                    let this = cx.undefined();
+                    let args = [obj.upcast::<JsValue>()];
+                    f.call(cx, this, args)?;
+                }
+                Ok(())
+            });
             Ok(())
         });
         if result.is_err() {
@@ -201,14 +205,14 @@ fn to_request_id(v: f64) -> u64 {
     }
 }
 
-fn connect(mut cx: FunctionContext) -> JsResult<JsBox<SessionHandle>> {
-    let url = cx.argument::<JsString>(0)?.value(&mut cx);
+fn connect<'cx>(cx: &mut FunctionContext<'cx>) -> JsResult<'cx, JsBox<SessionHandle>> {
+    let url = cx.argument::<JsString>(0)?.value(cx);
     let hashes_arr = cx.argument::<JsArray>(1)?;
-    let insecure = cx.argument::<JsBoolean>(2)?.value(&mut cx);
+    let insecure = cx.argument::<JsBoolean>(2)?.value(cx);
     let origin = {
         let v = cx.argument::<JsValue>(3)?;
-        if v.is_a::<JsString, _>(&mut cx) {
-            Some(v.downcast_or_throw::<JsString, _>(&mut cx)?.value(&mut cx))
+        if v.is_a::<JsString, _>(cx) {
+            Some(v.downcast_or_throw::<JsString, _>(cx)?.value(cx))
         } else {
             None
         }
@@ -220,10 +224,10 @@ fn connect(mut cx: FunctionContext) -> JsResult<JsBox<SessionHandle>> {
 
     // Certificate hashes.
     let mut hashes: Vec<[u8; 32]> = Vec::new();
-    let hlen = hashes_arr.len(&mut cx);
+    let hlen = hashes_arr.len(cx);
     for i in 0..hlen {
-        let elem = hashes_arr.get::<JsTypedArray<u8>, _, _>(&mut cx, i)?;
-        let slice = elem.as_slice(&cx);
+        let elem = hashes_arr.get::<JsTypedArray<u8>, _, _>(cx, i)?;
+        let slice = elem.as_slice(cx);
         if slice.len() == 32 {
             let mut h = [0u8; 32];
             h.copy_from_slice(slice);
@@ -235,22 +239,18 @@ fn connect(mut cx: FunctionContext) -> JsResult<JsBox<SessionHandle>> {
 
     // Extra headers.
     let mut extra_headers: Vec<(String, String)> = Vec::new();
-    let nlen = names_arr.len(&mut cx).min(vals_arr.len(&mut cx));
+    let nlen = names_arr.len(cx).min(vals_arr.len(cx));
     for i in 0..nlen {
-        let k = names_arr.get::<JsString, _, _>(&mut cx, i)?.value(&mut cx);
-        let v = vals_arr.get::<JsString, _, _>(&mut cx, i)?.value(&mut cx);
+        let k = names_arr.get::<JsString, _, _>(cx, i)?.value(cx);
+        let v = vals_arr.get::<JsString, _, _>(cx, i)?.value(cx);
         extra_headers.push((k, v));
     }
 
     // Offered WebTransport subprotocols.
     let mut protocols: Vec<String> = Vec::new();
-    let plen = protocols_arr.len(&mut cx);
+    let plen = protocols_arr.len(cx);
     for i in 0..plen {
-        protocols.push(
-            protocols_arr
-                .get::<JsString, _, _>(&mut cx, i)?
-                .value(&mut cx),
-        );
+        protocols.push(protocols_arr.get::<JsString, _, _>(cx, i)?.value(cx));
     }
 
     let parsed = match parse_url(&url) {
@@ -288,7 +288,7 @@ fn connect(mut cx: FunctionContext) -> JsResult<JsBox<SessionHandle>> {
 
     let sink: Box<dyn EventSink> = Box::new(NeonSink {
         channel: cx.channel(),
-        callback: Arc::new(callback.root(&mut cx)),
+        callback: Arc::new(callback.root(cx)),
         shared: shared.clone(),
         waker: waker.clone(),
     });
@@ -305,37 +305,43 @@ fn connect(mut cx: FunctionContext) -> JsResult<JsBox<SessionHandle>> {
         config: params,
     };
 
-    let shared_for_thread = shared.clone();
-    let thread = match std::thread::Builder::new()
-        .name("rwt-driver".into())
-        .spawn(move || {
-            driver::run(setup, poll, rx, sink, shared_for_thread);
-        }) {
-        Ok(h) => h,
-        Err(e) => return cx.throw_error(format!("failed to spawn driver thread: {e}")),
-    };
-
-    Ok(cx.boxed(SessionHandle {
+    // The handle exists before its thread does: creating it fails while the environment is being
+    // stopped, and a thread started without one would never be told to end.
+    let handle = cx.boxed(SessionHandle {
         tx: Mutex::new(Some(tx)),
         waker,
-        shared,
-        thread: Mutex::new(Some(thread)),
-    }))
+        shared: shared.clone(),
+        thread: Mutex::new(None),
+    });
+    let spawned = std::thread::Builder::new()
+        .name("rwt-driver".into())
+        .spawn(move || {
+            driver::run(setup, poll, rx, sink, shared);
+        });
+    match spawned {
+        Ok(thread) => {
+            if let Ok(mut slot) = handle.thread.lock() {
+                *slot = Some(thread);
+            }
+            Ok(handle)
+        }
+        Err(e) => cx.throw_error(format!("failed to spawn driver thread: {e}")),
+    }
 }
 
-fn open_stream(mut cx: FunctionContext) -> JsResult<JsUndefined> {
+fn open_stream<'cx>(cx: &mut FunctionContext<'cx>) -> JsResult<'cx, JsUndefined> {
     let handle = cx.argument::<JsBox<SessionHandle>>(0)?;
-    let bidi = cx.argument::<JsBoolean>(1)?.value(&mut cx);
-    let request_id = to_request_id(cx.argument::<JsNumber>(2)?.value(&mut cx));
+    let bidi = cx.argument::<JsBoolean>(1)?.value(cx);
+    let request_id = to_request_id(cx.argument::<JsNumber>(2)?.value(cx));
     handle.send(Command::OpenStream { request_id, bidi });
     Ok(cx.undefined())
 }
 
-fn write_stream(mut cx: FunctionContext) -> JsResult<JsUndefined> {
+fn write_stream<'cx>(cx: &mut FunctionContext<'cx>) -> JsResult<'cx, JsUndefined> {
     let handle = cx.argument::<JsBox<SessionHandle>>(0)?;
-    let id = to_stream_id(cx.argument::<JsNumber>(1)?.value(&mut cx));
-    let data = cx.argument::<JsTypedArray<u8>>(2)?.as_slice(&cx).to_vec();
-    let request_id = to_request_id(cx.argument::<JsNumber>(3)?.value(&mut cx));
+    let id = to_stream_id(cx.argument::<JsNumber>(1)?.value(cx));
+    let data = cx.argument::<JsTypedArray<u8>>(2)?.as_slice(cx).to_vec();
+    let request_id = to_request_id(cx.argument::<JsNumber>(3)?.value(cx));
     handle.send(Command::Write {
         id,
         data,
@@ -344,88 +350,88 @@ fn write_stream(mut cx: FunctionContext) -> JsResult<JsUndefined> {
     Ok(cx.undefined())
 }
 
-fn fin_stream(mut cx: FunctionContext) -> JsResult<JsUndefined> {
+fn fin_stream<'cx>(cx: &mut FunctionContext<'cx>) -> JsResult<'cx, JsUndefined> {
     let handle = cx.argument::<JsBox<SessionHandle>>(0)?;
-    let id = to_stream_id(cx.argument::<JsNumber>(1)?.value(&mut cx));
+    let id = to_stream_id(cx.argument::<JsNumber>(1)?.value(cx));
     handle.send(Command::Fin { id });
     Ok(cx.undefined())
 }
 
-fn reset_stream(mut cx: FunctionContext) -> JsResult<JsUndefined> {
+fn reset_stream<'cx>(cx: &mut FunctionContext<'cx>) -> JsResult<'cx, JsUndefined> {
     let handle = cx.argument::<JsBox<SessionHandle>>(0)?;
-    let id = to_stream_id(cx.argument::<JsNumber>(1)?.value(&mut cx));
-    let code = to_code(cx.argument::<JsNumber>(2)?.value(&mut cx));
+    let id = to_stream_id(cx.argument::<JsNumber>(1)?.value(cx));
+    let code = to_code(cx.argument::<JsNumber>(2)?.value(cx));
     handle.send(Command::ResetStream { id, code });
     Ok(cx.undefined())
 }
 
-fn stop_sending(mut cx: FunctionContext) -> JsResult<JsUndefined> {
+fn stop_sending<'cx>(cx: &mut FunctionContext<'cx>) -> JsResult<'cx, JsUndefined> {
     let handle = cx.argument::<JsBox<SessionHandle>>(0)?;
-    let id = to_stream_id(cx.argument::<JsNumber>(1)?.value(&mut cx));
-    let code = to_code(cx.argument::<JsNumber>(2)?.value(&mut cx));
+    let id = to_stream_id(cx.argument::<JsNumber>(1)?.value(cx));
+    let code = to_code(cx.argument::<JsNumber>(2)?.value(cx));
     handle.send(Command::StopSending { id, code });
     Ok(cx.undefined())
 }
 
-fn set_paused(mut cx: FunctionContext) -> JsResult<JsUndefined> {
+fn set_paused<'cx>(cx: &mut FunctionContext<'cx>) -> JsResult<'cx, JsUndefined> {
     let handle = cx.argument::<JsBox<SessionHandle>>(0)?;
-    let id = to_stream_id(cx.argument::<JsNumber>(1)?.value(&mut cx));
-    let paused = cx.argument::<JsBoolean>(2)?.value(&mut cx);
+    let id = to_stream_id(cx.argument::<JsNumber>(1)?.value(cx));
+    let paused = cx.argument::<JsBoolean>(2)?.value(cx);
     handle.send(Command::SetPaused { id, paused });
     Ok(cx.undefined())
 }
 
-fn send_datagram(mut cx: FunctionContext) -> JsResult<JsUndefined> {
+fn send_datagram<'cx>(cx: &mut FunctionContext<'cx>) -> JsResult<'cx, JsUndefined> {
     let handle = cx.argument::<JsBox<SessionHandle>>(0)?;
-    let data = cx.argument::<JsTypedArray<u8>>(1)?.as_slice(&cx).to_vec();
-    let request_id = to_request_id(cx.argument::<JsNumber>(2)?.value(&mut cx));
+    let data = cx.argument::<JsTypedArray<u8>>(1)?.as_slice(cx).to_vec();
+    let request_id = to_request_id(cx.argument::<JsNumber>(2)?.value(cx));
     handle.send(Command::SendDatagram { data, request_id });
     Ok(cx.undefined())
 }
 
-fn max_datagram_size(mut cx: FunctionContext) -> JsResult<JsNumber> {
+fn max_datagram_size<'cx>(cx: &mut FunctionContext<'cx>) -> JsResult<'cx, JsNumber> {
     let handle = cx.argument::<JsBox<SessionHandle>>(0)?;
     let n = handle.shared.max_datagram_size.load(Ordering::Relaxed);
     Ok(cx.number(n as f64))
 }
 
-fn is_ready(mut cx: FunctionContext) -> JsResult<JsBoolean> {
+fn is_ready<'cx>(cx: &mut FunctionContext<'cx>) -> JsResult<'cx, JsBoolean> {
     let handle = cx.argument::<JsBox<SessionHandle>>(0)?;
     Ok(cx.boolean(handle.shared.ready.load(Ordering::Relaxed)))
 }
 
-fn is_closed(mut cx: FunctionContext) -> JsResult<JsBoolean> {
+fn is_closed<'cx>(cx: &mut FunctionContext<'cx>) -> JsResult<'cx, JsBoolean> {
     let handle = cx.argument::<JsBox<SessionHandle>>(0)?;
     Ok(cx.boolean(handle.shared.closed.load(Ordering::Relaxed)))
 }
 
-fn close_session(mut cx: FunctionContext) -> JsResult<JsUndefined> {
+fn close_session<'cx>(cx: &mut FunctionContext<'cx>) -> JsResult<'cx, JsUndefined> {
     let handle = cx.argument::<JsBox<SessionHandle>>(0)?;
-    let code = to_code(cx.argument::<JsNumber>(1)?.value(&mut cx)) as u32;
-    let reason = cx.argument::<JsTypedArray<u8>>(2)?.as_slice(&cx).to_vec();
+    let code = to_code(cx.argument::<JsNumber>(1)?.value(cx)) as u32;
+    let reason = cx.argument::<JsTypedArray<u8>>(2)?.as_slice(cx).to_vec();
     handle.send(Command::Close { code, reason });
     Ok(cx.undefined())
 }
 
-fn drain(mut cx: FunctionContext) -> JsResult<JsUndefined> {
+fn drain<'cx>(cx: &mut FunctionContext<'cx>) -> JsResult<'cx, JsUndefined> {
     let handle = cx.argument::<JsBox<SessionHandle>>(0)?;
     handle.send(Command::Drain);
     Ok(cx.undefined())
 }
 
-fn get_stats(mut cx: FunctionContext) -> JsResult<JsUndefined> {
+fn get_stats<'cx>(cx: &mut FunctionContext<'cx>) -> JsResult<'cx, JsUndefined> {
     let handle = cx.argument::<JsBox<SessionHandle>>(0)?;
-    let request_id = to_request_id(cx.argument::<JsNumber>(1)?.value(&mut cx));
+    let request_id = to_request_id(cx.argument::<JsNumber>(1)?.value(cx));
     handle.send(Command::GetStats { request_id });
     Ok(cx.undefined())
 }
 
-fn export_keying_material(mut cx: FunctionContext) -> JsResult<JsUndefined> {
+fn export_keying_material<'cx>(cx: &mut FunctionContext<'cx>) -> JsResult<'cx, JsUndefined> {
     let handle = cx.argument::<JsBox<SessionHandle>>(0)?;
-    let request_id = to_request_id(cx.argument::<JsNumber>(1)?.value(&mut cx));
-    let label = cx.argument::<JsTypedArray<u8>>(2)?.as_slice(&cx).to_vec();
-    let context = cx.argument::<JsTypedArray<u8>>(3)?.as_slice(&cx).to_vec();
-    let length = cx.argument::<JsNumber>(4)?.value(&mut cx);
+    let request_id = to_request_id(cx.argument::<JsNumber>(1)?.value(cx));
+    let label = cx.argument::<JsTypedArray<u8>>(2)?.as_slice(cx).to_vec();
+    let context = cx.argument::<JsTypedArray<u8>>(3)?.as_slice(cx).to_vec();
+    let length = cx.argument::<JsNumber>(4)?.value(cx);
     if !length.is_finite() || length.fract() != 0.0 || !(1.0..=4096.0).contains(&length) {
         return cx.throw_range_error("outputLength must be an integer between 1 and 4096");
     }
@@ -439,7 +445,7 @@ fn export_keying_material(mut cx: FunctionContext) -> JsResult<JsUndefined> {
     Ok(cx.undefined())
 }
 
-fn shutdown(mut cx: FunctionContext) -> JsResult<JsUndefined> {
+fn shutdown<'cx>(cx: &mut FunctionContext<'cx>) -> JsResult<'cx, JsUndefined> {
     let handle = cx.argument::<JsBox<SessionHandle>>(0)?;
     handle.send(Command::Shutdown);
     Ok(cx.undefined())
@@ -500,13 +506,16 @@ impl ServerEventSink for NeonServerSink {
         let result = self.channel.try_send(move |mut cx| {
             // Dequeued: decrement and, if this cleared back-pressure, wake the driver.
             release_inflight_batch(&shared, &waker);
-            let f = cb.to_inner(&mut cx);
-            for msg in &messages {
-                let obj = server_msg_to_js(&mut cx, msg)?;
-                let this = cx.undefined();
-                let args = [obj.upcast::<JsValue>()];
-                f.call(&mut cx, this, args)?;
-            }
+            boundary::deliver(&mut cx, |cx| {
+                let f = cb.to_inner(cx);
+                for msg in &messages {
+                    let obj = server_msg_to_js(cx, msg)?;
+                    let this = cx.undefined();
+                    let args = [obj.upcast::<JsValue>()];
+                    f.call(cx, this, args)?;
+                }
+                Ok(())
+            });
             Ok(())
         });
         if result.is_err() {
@@ -515,12 +524,12 @@ impl ServerEventSink for NeonServerSink {
     }
 }
 
-fn server_listen(mut cx: FunctionContext) -> JsResult<JsBox<ServerHandle>> {
-    let cert_path = cx.argument::<JsString>(0)?.value(&mut cx);
-    let key_path = cx.argument::<JsString>(1)?.value(&mut cx);
-    let host = cx.argument::<JsString>(2)?.value(&mut cx);
-    let port = cx.argument::<JsNumber>(3)?.value(&mut cx) as u16;
-    let reuse_port = cx.argument::<JsBoolean>(4)?.value(&mut cx);
+fn server_listen<'cx>(cx: &mut FunctionContext<'cx>) -> JsResult<'cx, JsBox<ServerHandle>> {
+    let cert_path = cx.argument::<JsString>(0)?.value(cx);
+    let key_path = cx.argument::<JsString>(1)?.value(cx);
+    let host = cx.argument::<JsString>(2)?.value(cx);
+    let port = cx.argument::<JsNumber>(3)?.value(cx) as u16;
+    let reuse_port = cx.argument::<JsBoolean>(4)?.value(cx);
     let supported_arr = cx.argument::<JsArray>(5)?;
     let origins_val = cx.argument::<JsValue>(6)?;
     let resp_names = cx.argument::<JsArray>(7)?;
@@ -528,22 +537,18 @@ fn server_listen(mut cx: FunctionContext) -> JsResult<JsBox<ServerHandle>> {
     let callback = cx.argument::<JsFunction>(9)?;
 
     let mut supported_protocols: Vec<String> = Vec::new();
-    let slen = supported_arr.len(&mut cx);
+    let slen = supported_arr.len(cx);
     for i in 0..slen {
-        supported_protocols.push(
-            supported_arr
-                .get::<JsString, _, _>(&mut cx, i)?
-                .value(&mut cx),
-        );
+        supported_protocols.push(supported_arr.get::<JsString, _, _>(cx, i)?.value(cx));
     }
 
     // `allowedOrigins` is an array (allowlist) or null (allow any).
-    let allowed_origins: Option<Vec<String>> = if origins_val.is_a::<JsArray, _>(&mut cx) {
-        let arr = origins_val.downcast_or_throw::<JsArray, _>(&mut cx)?;
-        let olen = arr.len(&mut cx);
+    let allowed_origins: Option<Vec<String>> = if origins_val.is_a::<JsArray, _>(cx) {
+        let arr = origins_val.downcast_or_throw::<JsArray, _>(cx)?;
+        let olen = arr.len(cx);
         let mut v = Vec::with_capacity(olen as usize);
         for i in 0..olen {
-            v.push(arr.get::<JsString, _, _>(&mut cx, i)?.value(&mut cx));
+            v.push(arr.get::<JsString, _, _>(cx, i)?.value(cx));
         }
         Some(v)
     } else {
@@ -551,10 +556,10 @@ fn server_listen(mut cx: FunctionContext) -> JsResult<JsBox<ServerHandle>> {
     };
 
     let mut response_headers: Vec<(String, String)> = Vec::new();
-    let rlen = resp_names.len(&mut cx).min(resp_vals.len(&mut cx));
+    let rlen = resp_names.len(cx).min(resp_vals.len(cx));
     for i in 0..rlen {
-        let k = resp_names.get::<JsString, _, _>(&mut cx, i)?.value(&mut cx);
-        let v = resp_vals.get::<JsString, _, _>(&mut cx, i)?.value(&mut cx);
+        let k = resp_names.get::<JsString, _, _>(cx, i)?.value(cx);
+        let v = resp_vals.get::<JsString, _, _>(cx, i)?.value(cx);
         response_headers.push((k, v));
     }
 
@@ -571,7 +576,7 @@ fn server_listen(mut cx: FunctionContext) -> JsResult<JsBox<ServerHandle>> {
 
     let sink: Box<dyn ServerEventSink> = Box::new(NeonServerSink {
         channel: cx.channel(),
-        callback: Arc::new(callback.root(&mut cx)),
+        callback: Arc::new(callback.root(cx)),
         shared: shared.clone(),
         waker: waker.clone(),
     });
@@ -587,28 +592,34 @@ fn server_listen(mut cx: FunctionContext) -> JsResult<JsBox<ServerHandle>> {
         response_headers,
     };
 
-    let shared_for_thread = shared.clone();
-    let thread = match std::thread::Builder::new()
-        .name("rwt-server".into())
-        .spawn(move || {
-            server::run(setup, poll, rx, sink, shared_for_thread);
-        }) {
-        Ok(h) => h,
-        Err(e) => return cx.throw_error(format!("failed to spawn server thread: {e}")),
-    };
-
-    Ok(cx.boxed(ServerHandle {
+    // The handle exists before its thread does: creating it fails while the environment is being
+    // stopped, and a thread started without one would never be told to end.
+    let handle = cx.boxed(ServerHandle {
         tx: Mutex::new(Some(tx)),
         waker,
-        thread: Mutex::new(Some(thread)),
-    }))
+        thread: Mutex::new(None),
+    });
+    let spawned = std::thread::Builder::new()
+        .name("rwt-server".into())
+        .spawn(move || {
+            server::run(setup, poll, rx, sink, shared);
+        });
+    match spawned {
+        Ok(thread) => {
+            if let Ok(mut slot) = handle.thread.lock() {
+                *slot = Some(thread);
+            }
+            Ok(handle)
+        }
+        Err(e) => cx.throw_error(format!("failed to spawn server thread: {e}")),
+    }
 }
 
-fn server_open_stream(mut cx: FunctionContext) -> JsResult<JsUndefined> {
+fn server_open_stream<'cx>(cx: &mut FunctionContext<'cx>) -> JsResult<'cx, JsUndefined> {
     let handle = cx.argument::<JsBox<ServerHandle>>(0)?;
-    let session = to_stream_id(cx.argument::<JsNumber>(1)?.value(&mut cx));
-    let bidi = cx.argument::<JsBoolean>(2)?.value(&mut cx);
-    let request_id = to_request_id(cx.argument::<JsNumber>(3)?.value(&mut cx));
+    let session = to_stream_id(cx.argument::<JsNumber>(1)?.value(cx));
+    let bidi = cx.argument::<JsBoolean>(2)?.value(cx);
+    let request_id = to_request_id(cx.argument::<JsNumber>(3)?.value(cx));
     handle.send(ServerCommand::OpenStream {
         session,
         request_id,
@@ -617,12 +628,12 @@ fn server_open_stream(mut cx: FunctionContext) -> JsResult<JsUndefined> {
     Ok(cx.undefined())
 }
 
-fn server_write(mut cx: FunctionContext) -> JsResult<JsUndefined> {
+fn server_write<'cx>(cx: &mut FunctionContext<'cx>) -> JsResult<'cx, JsUndefined> {
     let handle = cx.argument::<JsBox<ServerHandle>>(0)?;
-    let session = to_stream_id(cx.argument::<JsNumber>(1)?.value(&mut cx));
-    let id = to_stream_id(cx.argument::<JsNumber>(2)?.value(&mut cx));
-    let data = cx.argument::<JsTypedArray<u8>>(3)?.as_slice(&cx).to_vec();
-    let request_id = to_request_id(cx.argument::<JsNumber>(4)?.value(&mut cx));
+    let session = to_stream_id(cx.argument::<JsNumber>(1)?.value(cx));
+    let id = to_stream_id(cx.argument::<JsNumber>(2)?.value(cx));
+    let data = cx.argument::<JsTypedArray<u8>>(3)?.as_slice(cx).to_vec();
+    let request_id = to_request_id(cx.argument::<JsNumber>(4)?.value(cx));
     handle.send(ServerCommand::Write {
         session,
         id,
@@ -632,37 +643,37 @@ fn server_write(mut cx: FunctionContext) -> JsResult<JsUndefined> {
     Ok(cx.undefined())
 }
 
-fn server_fin(mut cx: FunctionContext) -> JsResult<JsUndefined> {
+fn server_fin<'cx>(cx: &mut FunctionContext<'cx>) -> JsResult<'cx, JsUndefined> {
     let handle = cx.argument::<JsBox<ServerHandle>>(0)?;
-    let session = to_stream_id(cx.argument::<JsNumber>(1)?.value(&mut cx));
-    let id = to_stream_id(cx.argument::<JsNumber>(2)?.value(&mut cx));
+    let session = to_stream_id(cx.argument::<JsNumber>(1)?.value(cx));
+    let id = to_stream_id(cx.argument::<JsNumber>(2)?.value(cx));
     handle.send(ServerCommand::Fin { session, id });
     Ok(cx.undefined())
 }
 
-fn server_reset(mut cx: FunctionContext) -> JsResult<JsUndefined> {
+fn server_reset<'cx>(cx: &mut FunctionContext<'cx>) -> JsResult<'cx, JsUndefined> {
     let handle = cx.argument::<JsBox<ServerHandle>>(0)?;
-    let session = to_stream_id(cx.argument::<JsNumber>(1)?.value(&mut cx));
-    let id = to_stream_id(cx.argument::<JsNumber>(2)?.value(&mut cx));
-    let code = to_code(cx.argument::<JsNumber>(3)?.value(&mut cx));
+    let session = to_stream_id(cx.argument::<JsNumber>(1)?.value(cx));
+    let id = to_stream_id(cx.argument::<JsNumber>(2)?.value(cx));
+    let code = to_code(cx.argument::<JsNumber>(3)?.value(cx));
     handle.send(ServerCommand::ResetStream { session, id, code });
     Ok(cx.undefined())
 }
 
-fn server_stop_sending(mut cx: FunctionContext) -> JsResult<JsUndefined> {
+fn server_stop_sending<'cx>(cx: &mut FunctionContext<'cx>) -> JsResult<'cx, JsUndefined> {
     let handle = cx.argument::<JsBox<ServerHandle>>(0)?;
-    let session = to_stream_id(cx.argument::<JsNumber>(1)?.value(&mut cx));
-    let id = to_stream_id(cx.argument::<JsNumber>(2)?.value(&mut cx));
-    let code = to_code(cx.argument::<JsNumber>(3)?.value(&mut cx));
+    let session = to_stream_id(cx.argument::<JsNumber>(1)?.value(cx));
+    let id = to_stream_id(cx.argument::<JsNumber>(2)?.value(cx));
+    let code = to_code(cx.argument::<JsNumber>(3)?.value(cx));
     handle.send(ServerCommand::StopSending { session, id, code });
     Ok(cx.undefined())
 }
 
-fn server_set_paused(mut cx: FunctionContext) -> JsResult<JsUndefined> {
+fn server_set_paused<'cx>(cx: &mut FunctionContext<'cx>) -> JsResult<'cx, JsUndefined> {
     let handle = cx.argument::<JsBox<ServerHandle>>(0)?;
-    let session = to_stream_id(cx.argument::<JsNumber>(1)?.value(&mut cx));
-    let id = to_stream_id(cx.argument::<JsNumber>(2)?.value(&mut cx));
-    let paused = cx.argument::<JsBoolean>(3)?.value(&mut cx);
+    let session = to_stream_id(cx.argument::<JsNumber>(1)?.value(cx));
+    let id = to_stream_id(cx.argument::<JsNumber>(2)?.value(cx));
+    let paused = cx.argument::<JsBoolean>(3)?.value(cx);
     handle.send(ServerCommand::SetPaused {
         session,
         id,
@@ -671,11 +682,11 @@ fn server_set_paused(mut cx: FunctionContext) -> JsResult<JsUndefined> {
     Ok(cx.undefined())
 }
 
-fn server_send_datagram(mut cx: FunctionContext) -> JsResult<JsUndefined> {
+fn server_send_datagram<'cx>(cx: &mut FunctionContext<'cx>) -> JsResult<'cx, JsUndefined> {
     let handle = cx.argument::<JsBox<ServerHandle>>(0)?;
-    let session = to_stream_id(cx.argument::<JsNumber>(1)?.value(&mut cx));
-    let data = cx.argument::<JsTypedArray<u8>>(2)?.as_slice(&cx).to_vec();
-    let request_id = to_request_id(cx.argument::<JsNumber>(3)?.value(&mut cx));
+    let session = to_stream_id(cx.argument::<JsNumber>(1)?.value(cx));
+    let data = cx.argument::<JsTypedArray<u8>>(2)?.as_slice(cx).to_vec();
+    let request_id = to_request_id(cx.argument::<JsNumber>(3)?.value(cx));
     handle.send(ServerCommand::SendDatagram {
         session,
         data,
@@ -684,11 +695,11 @@ fn server_send_datagram(mut cx: FunctionContext) -> JsResult<JsUndefined> {
     Ok(cx.undefined())
 }
 
-fn server_close_session(mut cx: FunctionContext) -> JsResult<JsUndefined> {
+fn server_close_session<'cx>(cx: &mut FunctionContext<'cx>) -> JsResult<'cx, JsUndefined> {
     let handle = cx.argument::<JsBox<ServerHandle>>(0)?;
-    let session = to_stream_id(cx.argument::<JsNumber>(1)?.value(&mut cx));
-    let code = to_code(cx.argument::<JsNumber>(2)?.value(&mut cx)) as u32;
-    let reason = cx.argument::<JsTypedArray<u8>>(3)?.as_slice(&cx).to_vec();
+    let session = to_stream_id(cx.argument::<JsNumber>(1)?.value(cx));
+    let code = to_code(cx.argument::<JsNumber>(2)?.value(cx)) as u32;
+    let reason = cx.argument::<JsTypedArray<u8>>(3)?.as_slice(cx).to_vec();
     handle.send(ServerCommand::CloseSession {
         session,
         code,
@@ -697,17 +708,17 @@ fn server_close_session(mut cx: FunctionContext) -> JsResult<JsUndefined> {
     Ok(cx.undefined())
 }
 
-fn server_drain(mut cx: FunctionContext) -> JsResult<JsUndefined> {
+fn server_drain<'cx>(cx: &mut FunctionContext<'cx>) -> JsResult<'cx, JsUndefined> {
     let handle = cx.argument::<JsBox<ServerHandle>>(0)?;
-    let session = to_stream_id(cx.argument::<JsNumber>(1)?.value(&mut cx));
+    let session = to_stream_id(cx.argument::<JsNumber>(1)?.value(cx));
     handle.send(ServerCommand::Drain { session });
     Ok(cx.undefined())
 }
 
-fn server_get_stats(mut cx: FunctionContext) -> JsResult<JsUndefined> {
+fn server_get_stats<'cx>(cx: &mut FunctionContext<'cx>) -> JsResult<'cx, JsUndefined> {
     let handle = cx.argument::<JsBox<ServerHandle>>(0)?;
-    let session = to_stream_id(cx.argument::<JsNumber>(1)?.value(&mut cx));
-    let request_id = to_request_id(cx.argument::<JsNumber>(2)?.value(&mut cx));
+    let session = to_stream_id(cx.argument::<JsNumber>(1)?.value(cx));
+    let request_id = to_request_id(cx.argument::<JsNumber>(2)?.value(cx));
     handle.send(ServerCommand::GetStats {
         session,
         request_id,
@@ -715,13 +726,13 @@ fn server_get_stats(mut cx: FunctionContext) -> JsResult<JsUndefined> {
     Ok(cx.undefined())
 }
 
-fn server_export_keying_material(mut cx: FunctionContext) -> JsResult<JsUndefined> {
+fn server_export_keying_material<'cx>(cx: &mut FunctionContext<'cx>) -> JsResult<'cx, JsUndefined> {
     let handle = cx.argument::<JsBox<ServerHandle>>(0)?;
-    let session = to_stream_id(cx.argument::<JsNumber>(1)?.value(&mut cx));
-    let request_id = to_request_id(cx.argument::<JsNumber>(2)?.value(&mut cx));
-    let label = cx.argument::<JsTypedArray<u8>>(3)?.as_slice(&cx).to_vec();
-    let context = cx.argument::<JsTypedArray<u8>>(4)?.as_slice(&cx).to_vec();
-    let length = cx.argument::<JsNumber>(5)?.value(&mut cx);
+    let session = to_stream_id(cx.argument::<JsNumber>(1)?.value(cx));
+    let request_id = to_request_id(cx.argument::<JsNumber>(2)?.value(cx));
+    let label = cx.argument::<JsTypedArray<u8>>(3)?.as_slice(cx).to_vec();
+    let context = cx.argument::<JsTypedArray<u8>>(4)?.as_slice(cx).to_vec();
+    let length = cx.argument::<JsNumber>(5)?.value(cx);
     if !length.is_finite() || length.fract() != 0.0 || !(1.0..=4096.0).contains(&length) {
         return cx.throw_range_error("outputLength must be an integer between 1 and 4096");
     }
@@ -736,7 +747,7 @@ fn server_export_keying_material(mut cx: FunctionContext) -> JsResult<JsUndefine
     Ok(cx.undefined())
 }
 
-fn server_shutdown(mut cx: FunctionContext) -> JsResult<JsUndefined> {
+fn server_shutdown<'cx>(cx: &mut FunctionContext<'cx>) -> JsResult<'cx, JsUndefined> {
     let handle = cx.argument::<JsBox<ServerHandle>>(0)?;
     handle.send(ServerCommand::Shutdown);
     Ok(cx.undefined())
@@ -987,37 +998,53 @@ fn set_buf<'a>(
 
 #[neon::main]
 fn main(mut cx: ModuleContext) -> NeonResult<()> {
-    cx.export_function("connect", connect)?;
-    cx.export_function("openStream", open_stream)?;
-    cx.export_function("writeStream", write_stream)?;
-    cx.export_function("finStream", fin_stream)?;
-    cx.export_function("resetStream", reset_stream)?;
-    cx.export_function("stopSending", stop_sending)?;
-    cx.export_function("setPaused", set_paused)?;
-    cx.export_function("sendDatagram", send_datagram)?;
-    cx.export_function("maxDatagramSize", max_datagram_size)?;
-    cx.export_function("isReady", is_ready)?;
-    cx.export_function("isClosed", is_closed)?;
-    cx.export_function("closeSession", close_session)?;
-    cx.export_function("drain", drain)?;
-    cx.export_function("getStats", get_stats)?;
-    cx.export_function("exportKeyingMaterial", export_keying_material)?;
-    cx.export_function("shutdown", shutdown)?;
+    cx.export_function("connect", |cx| boundary::guard(cx, connect))?;
+    cx.export_function("openStream", |cx| boundary::guard(cx, open_stream))?;
+    cx.export_function("writeStream", |cx| boundary::guard(cx, write_stream))?;
+    cx.export_function("finStream", |cx| boundary::guard(cx, fin_stream))?;
+    cx.export_function("resetStream", |cx| boundary::guard(cx, reset_stream))?;
+    cx.export_function("stopSending", |cx| boundary::guard(cx, stop_sending))?;
+    cx.export_function("setPaused", |cx| boundary::guard(cx, set_paused))?;
+    cx.export_function("sendDatagram", |cx| boundary::guard(cx, send_datagram))?;
+    cx.export_function("maxDatagramSize", |cx| {
+        boundary::guard(cx, max_datagram_size)
+    })?;
+    cx.export_function("isReady", |cx| boundary::guard(cx, is_ready))?;
+    cx.export_function("isClosed", |cx| boundary::guard(cx, is_closed))?;
+    cx.export_function("closeSession", |cx| boundary::guard(cx, close_session))?;
+    cx.export_function("drain", |cx| boundary::guard(cx, drain))?;
+    cx.export_function("getStats", |cx| boundary::guard(cx, get_stats))?;
+    cx.export_function("exportKeyingMaterial", |cx| {
+        boundary::guard(cx, export_keying_material)
+    })?;
+    cx.export_function("shutdown", |cx| boundary::guard(cx, shutdown))?;
 
     // Server surface.
-    cx.export_function("serverListen", server_listen)?;
-    cx.export_function("serverOpenStream", server_open_stream)?;
-    cx.export_function("serverWrite", server_write)?;
-    cx.export_function("serverFin", server_fin)?;
-    cx.export_function("serverReset", server_reset)?;
-    cx.export_function("serverStopSending", server_stop_sending)?;
-    cx.export_function("serverSetPaused", server_set_paused)?;
-    cx.export_function("serverSendDatagram", server_send_datagram)?;
-    cx.export_function("serverCloseSession", server_close_session)?;
-    cx.export_function("serverDrain", server_drain)?;
-    cx.export_function("serverGetStats", server_get_stats)?;
-    cx.export_function("serverExportKeyingMaterial", server_export_keying_material)?;
-    cx.export_function("serverShutdown", server_shutdown)?;
+    cx.export_function("serverListen", |cx| boundary::guard(cx, server_listen))?;
+    cx.export_function("serverOpenStream", |cx| {
+        boundary::guard(cx, server_open_stream)
+    })?;
+    cx.export_function("serverWrite", |cx| boundary::guard(cx, server_write))?;
+    cx.export_function("serverFin", |cx| boundary::guard(cx, server_fin))?;
+    cx.export_function("serverReset", |cx| boundary::guard(cx, server_reset))?;
+    cx.export_function("serverStopSending", |cx| {
+        boundary::guard(cx, server_stop_sending)
+    })?;
+    cx.export_function("serverSetPaused", |cx| {
+        boundary::guard(cx, server_set_paused)
+    })?;
+    cx.export_function("serverSendDatagram", |cx| {
+        boundary::guard(cx, server_send_datagram)
+    })?;
+    cx.export_function("serverCloseSession", |cx| {
+        boundary::guard(cx, server_close_session)
+    })?;
+    cx.export_function("serverDrain", |cx| boundary::guard(cx, server_drain))?;
+    cx.export_function("serverGetStats", |cx| boundary::guard(cx, server_get_stats))?;
+    cx.export_function("serverExportKeyingMaterial", |cx| {
+        boundary::guard(cx, server_export_keying_material)
+    })?;
+    cx.export_function("serverShutdown", |cx| boundary::guard(cx, server_shutdown))?;
     Ok(())
 }
 

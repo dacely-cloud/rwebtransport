@@ -11,7 +11,7 @@ name = "rwebtransport_native"
 crate-type = ["cdylib"]
 
 [dependencies]
-neon = { version = "1", default-features = false, features = ["napi-8"] }
+neon = { version = "1", default-features = false, features = ["napi-8", "sys"] }
 wtcore.workspace = true
 quiche.workspace = true
 boring.workspace = true
