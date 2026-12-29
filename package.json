@@ -58,14 +58,14 @@
         "test:coverage": "npm run pretest && vitest run --coverage"
     },
     "devDependencies": {
-        "@types/node": "^26.6.11",
+        "@types/node": "^26.6.12",
         "@vitest/browser-webdriverio": "^5.0.0",
         "@vitest/coverage-v8": "^5.1.2",
         "esbuild": "^0.28.2",
-        "oxlint": "^1.95.0",
-        "oxlint-tsgolint": "^7.0.2008",
-        "prettier": "^3.10.1",
-        "typescript": "^7.0.2",
+        "oxlint": "^1.100.0",
+        "oxlint-tsgolint": "^7.1.2000",
+        "prettier": "^3.10.3",
+        "typescript": "^7.1.2",
         "vitest": "^5.1.2",
         "webdriverio": "^10.2.0"
     },
@@ -73,7 +73,9 @@
         "esbuild": "$esbuild",
         "archiver": {
             "readdir-glob": "^4.0.0"
-        }
+        },
+        "css-what": "^8.1.0",
+        "parse5": "^8.1.1"
     },
     "keywords": [
         "webtransport",
