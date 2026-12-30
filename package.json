@@ -70,6 +70,9 @@
         "webdriverio": "^10.2.0"
     },
     "overrides": {
+        "@wdio/config": {
+            "glob": "^15.0.20"
+        },
         "esbuild": "$esbuild",
         "archiver": {
             "readdir-glob": "^4.0.0"
